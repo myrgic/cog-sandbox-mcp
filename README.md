@@ -1,160 +1,123 @@
 # cog-sandbox-mcp
 
-Cog OS filesystem-coding-agent sandbox exposed via the Model Context Protocol.
+**File tools for an AI agent, locked inside a container.**
 
-Runs an MCP client's filesystem access through a rootless, network-isolated
-container, authorized one workspace at a time. Ships two tool families:
-structured filesystem tools (`read`, `write`, `edit`, `glob`, `grep`, `tree`,
-`list_directory`, plus duplicate-file helpers) that are always available, and
-an optional Cog OS bridge (`cogos_*` tools, gated on `COG_OS_BASE_URL`) that
-lets a sandboxed session register itself with a kernel, read and write a
-kernel-held event bus, and hand a task off to another session. See
-[Cog OS bridge tools](#cog-os-bridge-tools) below for the full list.
+An MCP server that gives an agent the usual coding tools (`read`, `write`, `edit`,
+`glob`, `grep`) but only inside folders you have authorized. The container has no
+network and doesn't run as root, so a confused agent can't reach the rest of your machine.
 
-## Transports
+It can also talk to a [CogOS](https://github.com/myrgic/cogos) kernel, though today only
+to read from it ([why](#cogos)).
 
-### stdio (default)
+## Install
 
-Unchanged. Launch via `python -m cog_sandbox_mcp` (or the `cog-sandbox-mcp`
-console script). One subprocess per MCP client.
-
-### HTTP (Streamable-HTTP, opt-in)
-
-Run one centralized server and connect multiple Claude Code sessions as
-independent clients via `mcp-remote`.
-
-Env-var switches (all optional, stdio remains the default):
-
-| Env var           | Default     | Purpose                                         |
-|-------------------|-------------|-------------------------------------------------|
-| `MCP_TRANSPORT`   | `stdio`     | `http` / `streamable-http` to enable HTTP mode  |
-| `MCP_HTTP_HOST`   | `127.0.0.1` | Bind address                                    |
-| `MCP_HTTP_PORT`   | `7823`      | Bind port                                       |
-| `MCP_HTTP_PATH`   | `/mcp`      | URL path for the Streamable-HTTP endpoint       |
-
-Launch:
+You need Docker or Podman. The script builds the image and prints the entry to paste
+into your MCP client's `mcp.json`. It doesn't change the client's settings.
 
 ```bash
-MCP_TRANSPORT=http python -m cog_sandbox_mcp
-# -> INFO  cog-sandbox-mcp HTTP transport listening at http://127.0.0.1:7823/mcp
+git clone https://github.com/myrgic/cog-sandbox-mcp.git
+cd cog-sandbox-mcp
+./install/install.sh                      # or: --runtime podman
 ```
 
-Wire into `.mcp.json` (Claude Code) using `mcp-remote`:
+On Windows, use `install\install.ps1`. The entry looks like this
+([examples](examples)):
 
 ```json
 {
   "mcpServers": {
     "cog-sandbox": {
-      "command": "npx",
-      "args": ["-y", "mcp-remote", "http://127.0.0.1:7823/mcp"]
+      "command": "docker",
+      "args": [
+        "run", "--rm", "-i", "--network=none",
+        "-v", "/path/to/your/workspaces:/workspace:rw",
+        "-e", "COG_SANDBOX_INITIAL_AUTH=my-project",
+        "cog-sandbox-mcp:0.6.0"
+      ]
     }
   }
 }
 ```
 
-Each session spawns its own `mcp-remote` stdio shim that proxies JSON-RPC to the
-shared HTTP server. The server sees each Claude Code session as an independent
-client.
+`COG_SANDBOX_INITIAL_AUTH` names the folders, separated by colons, that the agent may
+use from the start.
 
-## Environment for the sandbox itself
+## Tools
 
-- `COG_SANDBOX_ROOT` (parent directory of per-session workspaces).
-- `COG_SANDBOX_INITIAL_AUTH` (colon-separated list of workspace names to
-  pre-authorize on startup).
-- `COG_OS_BASE_URL` (if set, Cog OS bridge tools are registered). See
-  [`docs/BRIDGE_PATTERN.md`](docs/BRIDGE_PATTERN.md).
-- `COG_SANDBOX_SEATS_ENABLED` (if truthy, seat provisioning tools are
-  registered) and `COG_SANDBOX_SEATS_ROOT` (parent directory of provisioned
-  seat HOMEs; defaults to a `cog-sandbox-seats` directory alongside
-  `COG_SANDBOX_ROOT`). See [Seat provisioning tools](#seat-provisioning-tools)
-  below.
+| Group | Tools | When |
+|---|---|---|
+| Files | `read`, `write`, `edit`, `glob`, `grep`, `tree`, `list_directory` | always |
+| Duplicates | `hash_file`, `find_duplicates`, `consolidate_duplicates` | always |
+| Access | `list_authorized_paths`, `grant_path_access`, `revoke_path_access` | always |
+| CogOS | 14 `cogos_*` tools, below | when `COG_OS_BASE_URL` is set |
+| Seats | 4 `seat_*` tools, below | when `COG_SANDBOX_SEATS_ENABLED` is set |
 
-## Cog OS bridge tools
+### CogOS
 
-These tools only appear in the MCP tool list when `COG_OS_BASE_URL` is set at
-server startup. They call the kernel's `/v1/*` HTTP surface directly over
-plain HTTP, separate from the sandboxed container's own `--network=none`
-boundary: bridge calls go out from the MCP server process, not from inside
-the sandbox.
+> **Mostly not working against a current kernel.** The kernel now asks for a grant on
+> most routes, and this bridge can't send one yet. `cogos_status`, `cogos_resolve`,
+> `cogos_sessions_list` and `cogos_handoff_list_open` work. Registering a session,
+> claiming a handoff and using a bus are refused with a 401. Until that is mended, connect
+> your client to [the kernel's own MCP server](https://github.com/myrgic/cogos#connect-claude-code),
+> which has sessions and handoffs of its own.
 
-| Tool | What it does |
+The tools call the kernel over HTTP from the server process, so they need a server with
+network access, unlike the container above.
+
+| Tools | What they do |
 |---|---|
-| `cogos_status` | Checks whether the configured kernel is reachable. |
-| `cogos_emit` | Emits an event onto a Cog OS bus channel. |
-| `cogos_events_read` | Reads events from a bus (read-only; does not create the bus). |
-| `cogos_resolve` | Resolves a `cog://` URI and returns its contents. **Currently broken; see below.** |
-| `cogos_session_register` | Announces a session's presence on the kernel's session registry. |
-| `cogos_session_heartbeat` | Sends a periodic keep-alive for a registered session. |
-| `cogos_session_end` | Marks a session as ended. |
-| `cogos_sessions_list` | Lists sessions the kernel currently tracks. |
-| `cogos_handoff_offer` | Publishes a handoff offer (task + bootstrap prompt) for another session to pick up. |
-| `cogos_handoff_list_open` | Lists handoff offers currently available to claim. |
-| `cogos_handoff_claim` | Claims an open handoff offer and returns its full payload. |
-| `cogos_handoff_complete` | Marks a claimed handoff as finished. |
-| `cogos_channel_join` | Joins a channel (voice or text) for a registered session. |
-| `cogos_channel_leave` | Leaves a channel. |
+| `cogos_status` | Is the kernel there? |
+| `cogos_emit`, `cogos_events_read` | Write to and read from an event bus. |
+| `cogos_resolve` | Fetch what a `cog://` address points at. |
+| `cogos_session_register`, `cogos_session_heartbeat`, `cogos_session_end`, `cogos_sessions_list` | Say who is working, and see who else is. |
+| `cogos_handoff_offer`, `cogos_handoff_list_open`, `cogos_handoff_claim`, `cogos_handoff_complete` | Offer a task to another session, or take one over. |
+| `cogos_channel_join`, `cogos_channel_leave` | Join a text or voice channel. |
 
-The session and handoff tools together implement an identity + handoff
-protocol: a session registers, works, and either ends cleanly or offers a
-handoff that a successor session claims and completes. See
-[`docs/BRIDGE_PATTERN.md`](docs/BRIDGE_PATTERN.md) for the wire conventions
-shared across these tools, and `CHANGELOG.md` for the version each tool
-landed in.
+[The handoff protocol](docs/HANDOFF_PROTOCOL.md) and
+[the bridge's conventions](docs/BRIDGE_PATTERN.md) have the details.
 
-### `cogos_resolve` calls a route the kernel no longer serves
+### Seats
 
-`cogos_resolve` sends `GET {COG_OS_BASE_URL}/resolve`, a bare path with no
-`/v1/` prefix. The current kernel does not register that route; it only
-serves `GET /v1/resolve` and `GET /v1/uri/resolve`
-(`internal/engine/serve.go` in `myrgic/cogos`). Every call to
-`cogos_resolve` against a current kernel returns a 404.
+A seat is a separate Claude Code with its own home folder, keychain and sign-in, running
+in tmux, for trying something without touching your own. `seat_create`, `seat_list`,
+`seat_status` and `seat_destroy` manage them.
 
-Treat `cogos_resolve` as deprecated until it is updated to call
-`/v1/resolve`: do not rely on it, and do not route new work through it. The
-other thirteen bridge tools were checked against the same kernel route table
-and are current. Fixing `cogos_resolve` is a small code change (swap the
-request path in `src/cog_sandbox_mcp/tools/cogos_bridge.py`) and is tracked
-separately from this documentation pass.
+These run on the host, not in the container, and `seat_create` works on macOS only.
+Creating a seat never copies a credential: you attach to it and run `/login` yourself.
+Destroying one deletes its home folder and keychain.
 
-## Seat provisioning tools
+## One server for several sessions
 
-These tools only appear in the MCP tool list when `COG_SANDBOX_SEATS_ENABLED`
-is truthy at server startup — same conditional-registration posture as the
-Cog OS bridge tools above. They mechanize the sandboxed-CC-seat pattern: an
-isolated, co-drivable Claude Code instance with its own `HOME`, its own login
-keychain, and its own OAuth grant, standable up and torn down without ever
-touching the operator's live seat.
+By default each client starts its own server over stdio. To share one over HTTP, run it
+on the host. The tools still keep to the authorized folders, but there is no container
+around them:
 
-Host-side, not sandboxed: unlike the filesystem tools, seat tools shell out
-to `tmux`, `claude`, and (on macOS) `security` — none of which exist in this
-package's own rootless, network-isolated container image (see `Dockerfile`).
-Run the MCP server directly on the host to use them, or reach for a separate
-host-side invocation of this same package.
+```bash
+export COG_SANDBOX_ROOT=~/workspaces COG_SANDBOX_INITIAL_AUTH=my-project
+MCP_TRANSPORT=http uv run python -m cog_sandbox_mcp
+# listening at http://127.0.0.1:7823/mcp
+```
 
-| Tool | What it does |
-|---|---|
-| `seat_create` | Provisions a seat: `HOME` tree + work dir, isolated login keychain, marketplace + plugin install, detached tmux session running `claude`. |
-| `seat_list` | Lists provisioned seats with tmux-alive status and installed plugin versions. |
-| `seat_status` | Pane-tail capture for one seat, plus a kernel registry check via the Cog OS bridge if `COG_OS_BASE_URL` is set. |
-| `seat_destroy` | Kills the seat's tmux session, ends any matching kernel registry sessions, and deletes the seat's `HOME` (including its keychain). |
+## Settings
 
-**The login boundary.** `seat_create` never touches credential material. It
-creates an *empty* keychain so a fresh `/login` has somewhere to persist a
-token — it does not read, copy, or graft any existing OAuth token, API key,
-or `.credentials.json`. The operator (or a co-driving root seat) must attach
-to the returned tmux session and run `/login` there themselves; this mints a
-fresh, independently-rotating OAuth grant scoped to that seat alone. Watch
-the auth banner after login — it can default to a metered Console/org
-account rather than the intended subscription account.
+| Variable | Default | Purpose |
+|---|---|---|
+| `COG_SANDBOX_ROOT` | `/workspace` in the image | The folder that holds the workspaces |
+| `COG_SANDBOX_INITIAL_AUTH` | none, required | Workspaces authorized from the start, separated by colons |
+| `COG_OS_BASE_URL` | none | Kernel address; turns on the CogOS tools |
+| `COG_SANDBOX_SEATS_ENABLED` | off | Turns on the seat tools |
+| `COG_SANDBOX_SEATS_ROOT` | `cog-sandbox-seats`, beside the root | Where seats live |
+| `MCP_TRANSPORT` | `stdio` | `http` for one shared server |
+| `MCP_HTTP_HOST`, `MCP_HTTP_PORT`, `MCP_HTTP_PATH` | `127.0.0.1`, `7823`, `/mcp` | Where it listens |
 
-Isolation is a ladder: only `"config"` (HOME-tree + keychain isolation) is
-implemented today. `"profile"` and `"vm"` are reserved names for stronger
-future tiers; passing either raises a clear error naming the full ladder
-rather than silently downgrading to `"config"`.
+## Working on it
 
-**Graduation note.** This tool family is the userspace prototype of seat
-lifecycle management — hand-provisioning mechanized into MCP tools. Lifecycle
-authority (which seats exist, who may spawn one, how a seat's sessions
-compose with the kernel's own session registry) is expected to graduate into
-the CogOS kernel over time. Treat `seat_*` here as the working prototype, not
-the permanent home, for that authority.
+```bash
+uv run --extra dev --extra evals pytest
+```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md)
+
+## License
+
+[MIT](LICENSE)
