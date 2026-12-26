@@ -84,6 +84,8 @@ in tmux, for trying something without touching your own. `seat_create`, `seat_li
 
 These run on the host, not in the container, and `seat_create` works on macOS only.
 Creating a seat never copies a credential: you attach to it and run `/login` yourself.
+Check the banner afterwards: pick your subscription, not a Console account that bills by
+use.
 Destroying one deletes its home folder and keychain.
 
 ## One server for several sessions
